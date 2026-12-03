@@ -1,0 +1,769 @@
+diff --git a/internal/context/datapath.go b/internal/context/datapath.go
+index 46908f9..c88ff70 100644
+--- a/internal/context/datapath.go
++++ b/internal/context/datapath.go
+@@ -2,6 +2,7 @@ package context
+ 
+ import (
+ 	"fmt"
++	"reflect"
+ 	"strconv"
+ 
+ 	"github.com/google/uuid"
+@@ -244,16 +245,6 @@ func (node *DataPathNode) DeactivateUpLinkTunnel(smContext *SMContext) {
+ 				}
+ 			}
+ 		}
+-		if qerList := pdr.QER; qerList != nil {
+-			for _, qer := range qerList {
+-				if qer != nil {
+-					err = node.UPF.RemoveQER(qer)
+-					if err != nil {
+-						logger.CtxLog.Warnln("Deactivated UpLinkTunnel", err)
+-					}
+-				}
+-			}
+-		}
+ 		// Free URRs whose ref count reached 0 (RULE_REMOVE) from UPF pool
+ 		for _, urr := range pdr.URR {
+ 			if smContext.GetUrrState(upfId, urr.URRID) == RULE_REMOVE {
+@@ -290,16 +281,6 @@ func (node *DataPathNode) DeactivateUpLinkDcTunnel(smContext *SMContext) {
+ 				}
+ 			}
+ 		}
+-		if qerList := pdr.QER; qerList != nil {
+-			for _, qer := range qerList {
+-				if qer != nil {
+-					err = node.UPF.RemoveQER(qer)
+-					if err != nil {
+-						logger.CtxLog.Warnln("Deactivated UpLinkDctunnel", err)
+-					}
+-				}
+-			}
+-		}
+ 		// Free URRs whose ref count reached 0 (RULE_REMOVE) from UPF pool
+ 		for _, urr := range pdr.URR {
+ 			if smContext.GetUrrState(upfId, urr.URRID) == RULE_REMOVE {
+@@ -336,16 +317,6 @@ func (node *DataPathNode) DeactivateDownLinkTunnel(smContext *SMContext) {
+ 				}
+ 			}
+ 		}
+-		if qerList := pdr.QER; qerList != nil {
+-			for _, qer := range qerList {
+-				if qer != nil {
+-					err = node.UPF.RemoveQER(qer)
+-					if err != nil {
+-						logger.CtxLog.Warnln("Deactivated DownLinkTunnel", err)
+-					}
+-				}
+-			}
+-		}
+ 		// Free URRs whose ref count reached 0 (RULE_REMOVE) from UPF pool
+ 		for _, urr := range pdr.URR {
+ 			if smContext.GetUrrState(upfId, urr.URRID) == RULE_REMOVE {
+@@ -382,16 +353,6 @@ func (node *DataPathNode) DeactivateDownLinkDcTunnel(smContext *SMContext) {
+ 				}
+ 			}
+ 		}
+-		if qerList := pdr.QER; qerList != nil {
+-			for _, qer := range qerList {
+-				if qer != nil {
+-					err = node.UPF.RemoveQER(qer)
+-					if err != nil {
+-						logger.CtxLog.Warnln("Deactivated DownLinkDctunnel", err)
+-					}
+-				}
+-			}
+-		}
+ 		// Free URRs whose ref count reached 0 (RULE_REMOVE) from UPF pool
+ 		for _, urr := range pdr.URR {
+ 			if smContext.GetUrrState(upfId, urr.URRID) == RULE_REMOVE {
+@@ -1150,6 +1111,114 @@ func (dataPath *DataPath) ActivateDcTunnelAndPDR(smContext *SMContext, precedenc
+ 	dataPath.Activated = true
+ }
+ 
++func dataPathReferencesQER(dp *DataPath, target *QER) bool {
++	if dp == nil || !dp.Activated || target == nil {
++		return false
++	}
++
++	for node := dp.FirstDPNode; node != nil; node = node.Next() {
++		if node.UpLinkTunnel != nil && node.UpLinkTunnel.PDR != nil {
++			for _, qer := range node.UpLinkTunnel.PDR.QER {
++				if qer == target {
++					return true
++				}
++			}
++		}
++
++		if node.DownLinkTunnel != nil && node.DownLinkTunnel.PDR != nil {
++			for _, qer := range node.DownLinkTunnel.PDR.QER {
++				if qer == target {
++					return true
++				}
++			}
++		}
++	}
++
++	return false
++}
++
++func (dataPath *DataPath) releaseUnusedQERs(smContext *SMContext) {
++	if dataPath == nil || smContext == nil {
++		return
++	}
++
++	qerOwners := make(map[*QER]*UPF)
++
++	for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
++		if node.UPF == nil {
++			continue
++		}
++
++		collect := func(pdr *PDR) {
++			if pdr == nil {
++				return
++			}
++			for _, qer := range pdr.QER {
++				if qer != nil {
++					qerOwners[qer] = node.UPF
++				}
++			}
++		}
++
++		if node.UpLinkTunnel != nil {
++			collect(node.UpLinkTunnel.PDR)
++		}
++		if node.DownLinkTunnel != nil {
++			collect(node.DownLinkTunnel.PDR)
++		}
++	}
++
++	for qer, upf := range qerOwners {
++		inUse := false
++
++		pools := []*UPTunnel{smContext.Tunnel, smContext.DCTunnel}
++		for _, pool := range pools {
++			if pool == nil {
++				continue
++			}
++
++			for _, other := range pool.DataPathPool {
++				if other != dataPath && dataPathReferencesQER(other, qer) {
++					inUse = true
++					break
++				}
++			}
++
++			if inUse {
++				break
++			}
++		}
++
++		if !inUse {
++			for _, other := range smContext.DataPathToBeRemoved {
++				if other != dataPath && dataPathReferencesQER(other, qer) {
++					inUse = true
++					break
++				}
++			}
++		}
++
++		if inUse {
++			continue
++		}
++
++		if err := upf.RemoveQER(qer); err != nil {
++			logger.CtxLog.Warnln("releaseUnusedQERs: RemoveQER failed:", err)
++			continue
++		}
++
++		qerKey := getQosIdKey(upf.GetUUID(), qer.QFI.QFI)
++		if id, ok := smContext.QerUpfMap[qerKey]; ok && id == qer.QERID {
++			delete(smContext.QerUpfMap, qerKey)
++		}
++
++		upfID := upf.GetUUID()
++		if id, ok := smContext.AMBRQerMap[upfID]; ok && id == qer.QERID {
++			delete(smContext.AMBRQerMap, upfID)
++		}
++	}
++}
++
+ func (dataPath *DataPath) DeactivateTunnelAndPDR(smContext *SMContext) {
+ 	firstDPNode := dataPath.FirstDPNode
+ 
+@@ -1164,6 +1233,8 @@ func (dataPath *DataPath) DeactivateTunnelAndPDR(smContext *SMContext) {
+ 	}
+ 
+ 	dataPath.Activated = false
++
++	dataPath.releaseUnusedQERs(smContext)
+ }
+ 
+ func (dataPath *DataPath) DeactivateDcTunnelAndPDR(smContext *SMContext) {
+@@ -1180,6 +1251,8 @@ func (dataPath *DataPath) DeactivateDcTunnelAndPDR(smContext *SMContext) {
+ 	}
+ 
+ 	dataPath.Activated = false
++
++	dataPath.releaseUnusedQERs(smContext)
+ }
+ 
+ func (p *DataPath) RemovePDR() {
+@@ -1332,115 +1405,187 @@ func (p *DataPath) GetOrCreateUrr(smContext *SMContext, upf *UPF,
+ 	return nil
+ }
+ 
++// configureQERQoS configures the QoS attributes of a QER.
++// When qos is nil, it preserves existing rate limits (default QFI).
++func configureQERQoS(qer *QER, qfi uint8, qos *models.Pcf_SMPolCtrl_QosData) error {
++	if qer == nil {
++		return fmt.Errorf("cannot configure nil QER")
++	}
++
++	qer.QFI = pfcptype.QFI{QFI: qfi}
++	qer.GateStatus = &pfcptype.GateStatus{
++		ULGate: pfcptype.GateOpen,
++		DLGate: pfcptype.GateOpen,
++	}
++
++	if qos == nil {
++		return nil
++	}
++
++	mbrUL, err := util.BitRateTokbps(qos.MaxbrUl)
++	if err != nil {
++		return fmt.Errorf("invalid MBR UL for QFI %d: %w", qfi, err)
++	}
++
++	mbrDL, err := util.BitRateTokbps(qos.MaxbrDl)
++	if err != nil {
++		return fmt.Errorf("invalid MBR DL for QFI %d: %w", qfi, err)
++	}
++
++	qer.MBR = &pfcptype.MBR{
++		ULMBR: mbrUL,
++		DLMBR: mbrDL,
++	}
++
++	if isGBRFlow(qos) {
++		gbrUL, err := util.BitRateTokbps(qos.GbrUl)
++		if err != nil {
++			return fmt.Errorf("invalid GBR UL for QFI %d: %w", qfi, err)
++		}
++
++		gbrDL, err := util.BitRateTokbps(qos.GbrDl)
++		if err != nil {
++			return fmt.Errorf("invalid GBR DL for QFI %d: %w", qfi, err)
++		}
++
++		qer.GBR = &pfcptype.GBR{
++			ULGBR: gbrUL,
++			DLGBR: gbrDL,
++		}
++	} else {
++		// Remove stale GBR values when changing from GBR to non-GBR.
++		qer.GBR = nil
++	}
++
++	return nil
++}
++
+ func (p *DataPath) AddQoS(smContext *SMContext, qfi uint8, qos *models.Pcf_SMPolCtrl_QosData) {
+-	// QFI = 1 -> default QFI
+ 	if qos == nil && qfi != 1 {
+ 		return
+ 	}
++
+ 	logger.PduSessLog.Debugf("AddQoS called: QFI=%d, QosData=%+v", qfi, qos)
++
+ 	for node := p.FirstDPNode; node != nil; node = node.Next() {
+-		var qer *QER
++		if node.UPF == nil {
++			logger.PduSessLog.Errorf("AddQoS: nil UPF for QFI=%d", qfi)
++			return
++		}
+ 
+ 		currentUUID := node.UPF.GetUUID()
+ 		id := getQosIdKey(currentUUID, qfi)
+ 
+-		if qerId, ok := smContext.QerUpfMap[id]; !ok {
+-			logger.PduSessLog.Debugf("AddQoS: QER not exist for ID=%s, creating new QER", id)
+-			if newQER, err := node.UPF.AddQER(); err != nil {
+-				logger.PduSessLog.Errorln("new QER failed")
++		var qer *QER
++
++		if qerId, exists := smContext.QerUpfMap[id]; exists {
++			oldQER := node.UPF.GetQERById(qerId)
++			if oldQER == nil {
++				logger.PduSessLog.Errorf(
++					"AddQoS: QER ID=%d referenced by %s was not found",
++					qerId, id,
++				)
+ 				return
+-			} else {
+-				newQER.QFI = pfcptype.QFI{
+-					QFI: qfi,
+-				}
+-				newQER.GateStatus = &pfcptype.GateStatus{
+-					ULGate: pfcptype.GateOpen,
+-					DLGate: pfcptype.GateOpen,
++			}
++
++			// Configure a candidate first. This avoids partially modifying
++			// the active QER if bitrate conversion fails.
++			candidate := &QER{
++				QERID: oldQER.QERID,
++				MBR:   oldQER.MBR,
++				GBR:   oldQER.GBR,
++			}
++
++			if err := configureQERQoS(candidate, qfi, qos); err != nil {
++				logger.PduSessLog.Errorf("AddQoS: cannot update QER %d: %v", qerId, err)
++				return
++			}
++
++			changed := oldQER.QFI != candidate.QFI ||
++				!reflect.DeepEqual(oldQER.GateStatus, candidate.GateStatus) ||
++				!reflect.DeepEqual(oldQER.MBR, candidate.MBR) ||
++				!reflect.DeepEqual(oldQER.GBR, candidate.GBR)
++
++			if changed {
++				oldQER.QFI = candidate.QFI
++				oldQER.GateStatus = candidate.GateStatus
++				oldQER.MBR = candidate.MBR
++				oldQER.GBR = candidate.GBR
++
++				// Preserve initial creation and removal states.
++				// An existing RULE_CREATE QER is already installed in the UPF,
++				// so a QoS change must generate an UpdateQER.
++				switch oldQER.State {
++				case RULE_INITIAL, RULE_REMOVE:
++					// Keep the current state.
++				default:
++					oldQER.State = RULE_UPDATE
+ 				}
+-				if isGBRFlow(qos) {
+-					logger.PduSessLog.Debugf("AddQoS: GBR flow detected for QFI=%d", qfi)
+-					logger.PduSessLog.Debugf("AddQoS GBR fields: GbrUl='%s', GbrDl='%s', MaxbrUl='%s', MaxbrDl='%s'",
+-						qos.GbrUl, qos.GbrDl, qos.MaxbrUl, qos.MaxbrDl)
+-					var bitRateKbpsQoSGBRUL uint64
+-					var bitRateKbpsQoSGBRDL uint64
+-					var bitRateKbpsQoSMBRUL uint64
+-					var bitRateKbpsQoSMBRDL uint64
+-					var bitRateConvertErr error
+-					bitRateKbpsQoSGBRUL, bitRateConvertErr = util.BitRateTokbps(qos.GbrUl)
+-					if bitRateConvertErr != nil {
+-						logger.PduSessLog.Panicln("Cannot get the unit of GBRUL, please check the settings in web console")
+-						return
+-					}
+ 
+-					bitRateKbpsQoSGBRDL, bitRateConvertErr = util.BitRateTokbps(qos.GbrDl)
+-					if bitRateConvertErr != nil {
+-						logger.PduSessLog.Panicln("Cannot get the unit of GBRDL, please check the settings in web console")
+-						return
+-					}
++				logger.PduSessLog.Infof(
++					"AddQoS: QER %d updated in memory; state=%d",
++					qerId, oldQER.State,
++				)
++			} else {
++				logger.PduSessLog.Debugf(
++					"AddQoS: QER %d unchanged; no PFCP update required",
++					qerId,
++				)
++			}
+ 
+-					bitRateKbpsQoSMBRUL, bitRateConvertErr = util.BitRateTokbps(qos.MaxbrUl)
+-					if bitRateConvertErr != nil {
+-						logger.PduSessLog.Panicln("Cannot get the unit of MBRUL, please check the settings in web console")
+-						return
+-					}
++			qer = oldQER
++		} else {
++			logger.PduSessLog.Debugf("AddQoS: creating QER for %s", id)
+ 
+-					bitRateKbpsQoSMBRDL, bitRateConvertErr = util.BitRateTokbps(qos.MaxbrDl)
+-					if bitRateConvertErr != nil {
+-						logger.PduSessLog.Panicln("Cannot get the unit of MBRDL, please check the settings in web console")
+-						return
+-					}
++			newQER, err := node.UPF.AddQER()
++			if err != nil {
++				logger.PduSessLog.Errorf("AddQoS: cannot create QER: %v", err)
++				return
++			}
+ 
+-					logger.PduSessLog.Debugf("AddQoS: Setting GBR/MBR on QER: ULGBR=%d, DLGBR=%d, ULMBR=%d, DLMBR=%d",
+-						bitRateKbpsQoSGBRUL, bitRateKbpsQoSGBRDL, bitRateKbpsQoSMBRUL, bitRateKbpsQoSMBRDL)
+-					newQER.GBR = &pfcptype.GBR{
+-						ULGBR: bitRateKbpsQoSGBRUL,
+-						DLGBR: bitRateKbpsQoSGBRDL,
+-					}
+-					newQER.MBR = &pfcptype.MBR{
+-						ULMBR: bitRateKbpsQoSMBRUL,
+-						DLMBR: bitRateKbpsQoSMBRDL,
+-					}
+-				} else {
+-					logger.PduSessLog.Debugf("AddQoS: Non-GBR flow for QFI=%d", qfi)
+-					var bitRateKbpsSessionAmbrMBRUL uint64
+-					var bitRateKbpsSessionAmbrMBRDL uint64
+-					var bitRateConvertErr error
+-					bitRateKbpsSessionAmbrMBRUL, bitRateConvertErr = util.BitRateTokbps(qos.MaxbrUl)
+-					if bitRateConvertErr != nil {
+-						logger.PduSessLog.Error("Cannot get the unit of MBRUL, please check the settings in web console")
+-						return
+-					}
+-					bitRateKbpsSessionAmbrMBRDL, bitRateConvertErr = util.BitRateTokbps(qos.MaxbrDl)
++			if err := configureQERQoS(newQER, qfi, qos); err != nil {
++				logger.PduSessLog.Errorf("AddQoS: cannot configure new QER: %v", err)
+ 
+-					if bitRateConvertErr != nil {
+-						logger.PduSessLog.Error("Cannot get the unit of MBRDL, please check the settings in web console")
+-						return
+-					}
+-					// Non-GBR flow should follows session-AMBR
+-					newQER.MBR = &pfcptype.MBR{
+-						ULMBR: bitRateKbpsSessionAmbrMBRUL,
+-						DLMBR: bitRateKbpsSessionAmbrMBRDL,
+-					}
++				if removeErr := node.UPF.RemoveQER(newQER); removeErr != nil {
++					logger.PduSessLog.Errorf(
++						"AddQoS: failed to release unused QER %d: %v",
++						newQER.QERID, removeErr,
++					)
+ 				}
+-				qer = newQER
++				return
+ 			}
+-			logger.PduSessLog.Debugf("AddQoS: New QER created with ID=%s, QERID=%d", id, qer.QERID)
++
++			// AddQER initializes the state as RULE_INITIAL.
++			qer = newQER
+ 			smContext.QerUpfMap[id] = qer.QERID
+-		} else {
+-			logger.PduSessLog.Debugf("AddQoS: QER already exists for ID=%s, qerId=%d, retrieving existing QER", id, qerId)
+-			oldQER := node.UPF.GetQERById(qerId)
+-			if oldQER != nil {
+-				logger.PduSessLog.Debugf("AddQoS: Using existing QER with QERID=%d", qerId)
+-				qer = oldQER
+-			}
++
++			logger.PduSessLog.Infof(
++				"AddQoS: created QER ID=%d for QFI=%d",
++				qer.QERID, qfi,
++			)
+ 		}
+-		if qer != nil {
+-			if node.UpLinkTunnel != nil && node.UpLinkTunnel.PDR != nil {
+-				node.UpLinkTunnel.PDR.QER = append(node.UpLinkTunnel.PDR.QER, qer)
++
++		if qer == nil {
++			continue
++		}
++
++		appendQER := func(pdr *PDR) {
++			if pdr == nil {
++				return
+ 			}
+-			if node.DownLinkTunnel != nil && node.DownLinkTunnel.PDR != nil {
+-				node.DownLinkTunnel.PDR.QER = append(node.DownLinkTunnel.PDR.QER, qer)
++			for _, existing := range pdr.QER {
++				if existing == qer {
++					return
++				}
+ 			}
++			pdr.QER = append(pdr.QER, qer)
++		}
++
++		if node.UpLinkTunnel != nil {
++			appendQER(node.UpLinkTunnel.PDR)
++		}
++		if node.DownLinkTunnel != nil {
++			appendQER(node.DownLinkTunnel.PDR)
+ 		}
+ 	}
+ }
+diff --git a/internal/pfcp/message/build_establishment.go b/internal/pfcp/message/build_establishment.go
+index 5918672..f606185 100644
+--- a/internal/pfcp/message/build_establishment.go
++++ b/internal/pfcp/message/build_establishment.go
+@@ -200,7 +200,37 @@ func newCreatePDRIE(pdr *context.PDR) (*ie.IE, error) {
+ 	}
+ 	return ie.NewCreatePDR(children...), nil
+ }
++func newUpdateQERIE(qer *context.QER) (*ie.IE, error) {
++	if qer.QFI.QFI > 63 {
++		return nil, fmt.Errorf("QFI %d exceeds 6 bits", qer.QFI.QFI)
++	}
++
++	children := []*ie.IE{ie.NewQERID(qer.QERID)}
++
++	if gate := qer.GateStatus; gate != nil {
++		if gate.ULGate > 1 || gate.DLGate > 1 {
++			return nil, fmt.Errorf("invalid Gate Status UL=%d DL=%d", gate.ULGate, gate.DLGate)
++		}
++		children = append(children, ie.NewGateStatus(uint8(gate.ULGate), uint8(gate.DLGate)))
++	}
++
++	if mbr := qer.MBR; mbr != nil {
++		if mbr.ULMBR > maxPFCPBitrate || mbr.DLMBR > maxPFCPBitrate {
++			return nil, fmt.Errorf("MBR exceeds 40 bits: UL=%d DL=%d", mbr.ULMBR, mbr.DLMBR)
++		}
++		children = append(children, ie.NewMBR(mbr.ULMBR, mbr.DLMBR))
++	}
++
++	if gbr := qer.GBR; gbr != nil {
++		if gbr.ULGBR > maxPFCPBitrate || gbr.DLGBR > maxPFCPBitrate {
++			return nil, fmt.Errorf("GBR exceeds 40 bits: UL=%d DL=%d", gbr.ULGBR, gbr.DLGBR)
++		}
++		children = append(children, ie.NewGBR(gbr.ULGBR, gbr.DLGBR))
++	}
+ 
++	children = append(children, ie.NewQFI(qer.QFI.QFI))
++	return ie.NewUpdateQER(children...), nil
++}
+ func newPDIIE(pdi *context.PDI) (*ie.IE, error) {
+ 	if pdi.SourceInterface.InterfaceValue > 0x0f {
+ 		return nil, fmt.Errorf("source interface %d exceeds 4 bits", pdi.SourceInterface.InterfaceValue)
+diff --git a/internal/pfcp/message/build_modification.go b/internal/pfcp/message/build_modification.go
+index f62b196..d7f6f67 100644
+--- a/internal/pfcp/message/build_modification.go
++++ b/internal/pfcp/message/build_modification.go
+@@ -121,16 +121,23 @@ func BuildSessionModificationRequest(
+ 		qerByID[qer.QERID] = qer
+ 	}
+ 	for _, qerID := range sortedRuleIDs(qerByID) {
+-		qer := qerByID[qerID]
+-		if qer.State == context.RULE_INITIAL {
+-			createQER, err := newCreateQERIE(qer)
+-			if err != nil {
+-				return nil, fmt.Errorf("build Session Modification QER %d: %w", qer.QERID, err)
+-			}
+-			ies = append(ies, createQER)
++	qer := qerByID[qerID]
++	switch qer.State {
++	case context.RULE_INITIAL:
++		createQER, err := newCreateQERIE(qer)
++		if err != nil {
++			return nil, fmt.Errorf("build Session Modification Create QER %d: %w", qer.QERID, err)
+ 		}
+-		qer.State = context.RULE_CREATE
++		ies = append(ies, createQER)
++	case context.RULE_UPDATE:
++		updateQER, err := newUpdateQERIE(qer)
++		if err != nil {
++			return nil, fmt.Errorf("build Session Modification Update QER %d: %w", qer.QERID, err)
++		}
++		ies = append(ies, updateQER)
+ 	}
++	qer.State = context.RULE_CREATE
++}
+ 
+ 	urrByID := make(map[uint32]*context.URR, len(urrList))
+ 	for index, urr := range urrList {
+diff --git a/internal/pfcp/message/build_modification_test.go b/internal/pfcp/message/build_modification_test.go
+index 86a4e4e..5c21a93 100644
+--- a/internal/pfcp/message/build_modification_test.go
++++ b/internal/pfcp/message/build_modification_test.go
+@@ -3,7 +3,6 @@ package message_test
+ import (
+ 	"net"
+ 	"testing"
+-
+ 	"github.com/stretchr/testify/require"
+ 	"github.com/wmnsk/go-pfcp/ie"
+ 	goPfcpMessage "github.com/wmnsk/go-pfcp/message"
+@@ -144,3 +143,62 @@ func TestBuildSessionModificationUpdateURRKeepsVolumeThresholdSemantics(t *testi
+ 	require.Equal(t, uint64(1_000), threshold.UplinkVolume)
+ 	require.Equal(t, uint64(1_000), threshold.DownlinkVolume)
+ }
++func TestBuildSessionModificationRequestSerializesUpdateQER(t *testing.T) {
++	initDirectBuilderTestContext(t)
++
++	const (
++		upfIP   = "10.4.0.5"
++		upfUUID = "update-qer-upf"
++	)
++
++	smContext := context.NewSMContext("imsi-208930000000105", 10)
++	smContext.PFCPContext[upfIP] = &context.PFCPSessionContext{
++		LocalSEID: 505, RemoteSEID: 606,
++	}
++
++	qer := &context.QER{
++		QERID: 9,
++		QFI:   pfcptype.QFI{QFI: 2},
++		MBR: &pfcptype.MBR{
++			ULMBR: 100_000_000,
++			DLMBR: 100_000_000,
++		},
++		State: context.RULE_UPDATE,
++	}
++
++	request, err := pfcp_message.BuildSessionModificationRequest(
++		upfIP, upfUUID, smContext,
++		nil, nil, nil, []*context.QER{qer}, nil,
++	)
++	require.NoError(t, err)
++
++	wire, err := request.Marshal()
++	require.NoError(t, err)
++
++	parsedMessage, err := goPfcpMessage.Parse(wire)
++	require.NoError(t, err)
++
++	parsed, ok := parsedMessage.(*goPfcpMessage.SessionModificationRequest)
++	require.True(t, ok)
++
++	require.Len(t, parsed.UpdateQER, 1)
++
++	children, err := parsed.UpdateQER[0].UpdateQER()
++	require.NoError(t, err)
++
++	requireIEUint32(t, findIE(t, children, ie.QERID), qer.QERID, (*ie.IE).QERID)
++
++	qfi, err := findIE(t, children, ie.QFI).QFI()
++	require.NoError(t, err)
++	require.Equal(t, uint8(2), qfi)
++
++	mbrUL, err := findIE(t, children, ie.MBR).MBRUL()
++	require.NoError(t, err)
++	mbrDL, err := findIE(t, children, ie.MBR).MBRDL()
++	require.NoError(t, err)
++
++	require.Equal(t, uint64(100_000_000), mbrUL)
++	require.Equal(t, uint64(100_000_000), mbrDL)
++
++	require.Equal(t, context.RULE_CREATE, qer.State)
++}
+diff --git a/internal/context/datapath_qer_test.go b/internal/context/datapath_qer_test.go
+new file mode 100644
+index 0000000..c6de17d
+--- /dev/null
++++ b/internal/context/datapath_qer_test.go
+@@ -0,0 +1,123 @@
++package context
++
++import (
++	"context"
++	"math"
++	"net"
++	"testing"
++
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/smf/internal/pfcp/pfcptype"
++	"github.com/free5gc/smf/pkg/factory"
++	"github.com/free5gc/util/idgenerator"
++)
++
++func newQERQoSTestFixture(t *testing.T, initialState RuleState) (*DataPath, *SMContext, *QER) {
++	t.Helper()
++
++	if TeidGenerator == nil {
++		TeidGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
++	}
++
++	nodeID := &pfcptype.NodeID{
++		NodeIdType: pfcptype.NodeIdTypeIpv4Address,
++		IP:         net.ParseIP("127.0.0.1"),
++	}
++
++	ifaces := []*factory.InterfaceUpfInfoItem{
++		{
++			InterfaceType:    "N3",
++			Endpoints:        []string{"127.0.0.1"},
++			NetworkInstances: []string{"internet"},
++		},
++	}
++
++	upf := NewUPF(nodeID, ifaces)
++	upf.EstablishAssociation(context.Background())
++	t.Cleanup(upf.CancelAssociation)
++
++	smContext := NewSMContext("imsi-001010000000001", 10)
++
++	qer, err := upf.AddQER()
++	if err != nil {
++		t.Fatalf("AddQER failed: %v", err)
++	}
++
++	initialQoS := &models.Pcf_SMPolCtrl_QosData{
++		Var5qi:  1,
++		GbrUl:   "50 Mbps",
++		GbrDl:   "100 Mbps",
++		MaxbrUl: "150 Mbps",
++		MaxbrDl: "200 Mbps",
++	}
++
++	if err := configureQERQoS(qer, 2, initialQoS); err != nil {
++		t.Fatalf("configureQERQoS failed: %v", err)
++	}
++
++	qer.State = initialState
++	smContext.QerUpfMap[getQosIdKey(upf.GetUUID(), 2)] = qer.QERID
++
++	node := NewDataPathNode()
++	node.UPF = upf
++
++	dp := NewDataPath()
++	dp.FirstDPNode = node
++
++	return dp, smContext, qer
++}
++
++func TestAddQoSMarksExistingQERAsUpdate(t *testing.T) {
++	dp, smContext, qer := newQERQoSTestFixture(t, RULE_CREATE)
++
++	updatedQoS := &models.Pcf_SMPolCtrl_QosData{
++		Var5qi:  1,
++		GbrUl:   "75 Mbps",
++		GbrDl:   "125 Mbps",
++		MaxbrUl: "250 Mbps",
++		MaxbrDl: "300 Mbps",
++	}
++
++	dp.AddQoS(smContext, 2, updatedQoS)
++
++	if qer.State != RULE_UPDATE {
++		t.Fatalf("expected RULE_UPDATE, got %d", qer.State)
++	}
++
++	if qer.MBR == nil || qer.MBR.ULMBR != 250000 || qer.MBR.DLMBR != 300000 {
++		t.Fatalf("unexpected MBR after update: %+v", qer.MBR)
++	}
++
++	if qer.GBR == nil || qer.GBR.ULGBR != 75000 || qer.GBR.DLGBR != 125000 {
++		t.Fatalf("unexpected GBR after update: %+v", qer.GBR)
++	}
++
++	// Reapplying identical QoS must not change the pending state.
++	dp.AddQoS(smContext, 2, updatedQoS)
++
++	if qer.State != RULE_UPDATE {
++		t.Fatalf("expected RULE_UPDATE to remain, got %d", qer.State)
++	}
++}
++
++func TestAddQoSPreservesInitialQERState(t *testing.T) {
++	dp, smContext, qer := newQERQoSTestFixture(t, RULE_INITIAL)
++
++	updatedQoS := &models.Pcf_SMPolCtrl_QosData{
++		Var5qi:  1,
++		GbrUl:   "75 Mbps",
++		GbrDl:   "125 Mbps",
++		MaxbrUl: "250 Mbps",
++		MaxbrDl: "300 Mbps",
++	}
++
++	dp.AddQoS(smContext, 2, updatedQoS)
++
++	if qer.State != RULE_INITIAL {
++		t.Fatalf("expected RULE_INITIAL to be preserved, got %d", qer.State)
++	}
++
++	if qer.MBR == nil || qer.MBR.ULMBR != 250000 || qer.MBR.DLMBR != 300000 {
++		t.Fatalf("unexpected MBR after configuration: %+v", qer.MBR)
++	}
++}

@@ -1,0 +1,186 @@
+diff --git a/internal/forwarder/gtp5g.go b/internal/forwarder/gtp5g.go
+index 29287db..eb12a84 100644
+--- a/internal/forwarder/gtp5g.go
++++ b/internal/forwarder/gtp5g.go
+@@ -1759,6 +1759,140 @@ func (g *Gtp5g) rollbackCreatedRules(plan *ModificationPlan, created *createdRul
+ 	}
+ }
+ 
++type qerUpdateSnapshot struct {
++	plan  *QERPlan
++	attrs []nl.Attr
++}
++
++func qerRestoreAttrs(qer *gtp5gnl.QER) []nl.Attr {
++	return []nl.Attr{
++		{Type: gtp5gnl.QER_GATE, Value: nl.AttrU8(qer.Gate)},
++		{Type: gtp5gnl.QER_CORR_ID, Value: nl.AttrU32(qer.CorrID)},
++		{Type: gtp5gnl.QER_MBR, Value: nl.AttrList{
++			{Type: gtp5gnl.QER_MBR_UL_HIGH32, Value: nl.AttrU32(qer.MBR.ULHigh)},
++			{Type: gtp5gnl.QER_MBR_UL_LOW8, Value: nl.AttrU8(qer.MBR.ULLow)},
++			{Type: gtp5gnl.QER_MBR_DL_HIGH32, Value: nl.AttrU32(qer.MBR.DLHigh)},
++			{Type: gtp5gnl.QER_MBR_DL_LOW8, Value: nl.AttrU8(qer.MBR.DLLow)},
++		}},
++		{Type: gtp5gnl.QER_GBR, Value: nl.AttrList{
++			{Type: gtp5gnl.QER_GBR_UL_HIGH32, Value: nl.AttrU32(qer.GBR.ULHigh)},
++			{Type: gtp5gnl.QER_GBR_UL_LOW8, Value: nl.AttrU8(qer.GBR.ULLow)},
++			{Type: gtp5gnl.QER_GBR_DL_HIGH32, Value: nl.AttrU32(qer.GBR.DLHigh)},
++			{Type: gtp5gnl.QER_GBR_DL_LOW8, Value: nl.AttrU8(qer.GBR.DLLow)},
++		}},
++		{Type: gtp5gnl.QER_QFI, Value: nl.AttrU8(qer.QFI)},
++		{Type: gtp5gnl.QER_RQI, Value: nl.AttrU8(qer.RQI)},
++		{Type: gtp5gnl.QER_PPI, Value: nl.AttrU8(qer.PPI)},
++	}
++}
++
++func sameQEROID(a, b gtp5gnl.OID) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func (g *Gtp5g) snapshotQERUpdates(
++	plans []*QERPlan,
++	creates []*QERPlan,
++) ([]qerUpdateSnapshot, error) {
++	snapshots := make([]qerUpdateSnapshot, 0, len(plans))
++
++	for _, update := range plans {
++		for _, create := range creates {
++			if sameQEROID(update.OID, create.OID) {
++				return nil, fmt.Errorf(
++					"UpdateQER[%#x] also appears in CreateQERs",
++					update.QERID,
++				)
++			}
++		}
++
++		qer, err := gtp5gnl.GetQEROID(
++			g.client, g.link.link, update.OID,
++		)
++		if err != nil {
++			return nil, fmt.Errorf(
++				"snapshot UpdateQER[%#x]: %w",
++				update.QERID, err,
++			)
++		}
++		if qer == nil {
++			return nil, fmt.Errorf(
++				"snapshot UpdateQER[%#x]: empty kernel QER",
++				update.QERID,
++			)
++		}
++
++		snapshots = append(snapshots, qerUpdateSnapshot{
++			plan:  update,
++			attrs: qerRestoreAttrs(qer),
++		})
++	}
++
++	return snapshots, nil
++}
++
++func (g *Gtp5g) applyQERUpdates(
++	snapshots []qerUpdateSnapshot,
++) error {
++	attempted := make([]qerUpdateSnapshot, 0, len(snapshots))
++
++	for _, snapshot := range snapshots {
++		// Inclui a QER atual: erro Netlink não garante que ela
++		// permaneceu intacta no kernel.
++		attempted = append(attempted, snapshot)
++
++		err := gtp5gnl.UpdateQEROID(
++			g.client, g.link.link,
++			snapshot.plan.OID, snapshot.plan.Attrs,
++		)
++		if err == nil {
++			continue
++		}
++
++		rollbackFailures := make([]string, 0)
++
++		for i := len(attempted) - 1; i >= 0; i-- {
++			previous := attempted[i]
++
++			rollbackErr := gtp5gnl.UpdateQEROID(
++				g.client, g.link.link,
++				previous.plan.OID, previous.attrs,
++			)
++			if rollbackErr != nil {
++				rollbackFailures = append(
++					rollbackFailures,
++					fmt.Sprintf(
++						"QER[%#x]: %v",
++						previous.plan.QERID, rollbackErr,
++					),
++				)
++			}
++		}
++
++		if len(rollbackFailures) > 0 {
++			return fmt.Errorf(
++				"UpdateQER[%#x] failed: %w; rollback failures: %v",
++				snapshot.plan.QERID, err, rollbackFailures,
++			)
++		}
++
++		return fmt.Errorf(
++			"UpdateQER[%#x] failed; previous QER state restored: %w",
++			snapshot.plan.QERID, err,
++		)
++	}
++
++	return nil
++}
++
+ // ExecuteModificationPlan executes all operations in the plan.
+ //
+ // Create operations use fail-fast semantics: on the first Create failure the
+@@ -1775,6 +1909,13 @@ func (g *Gtp5g) ExecuteModificationPlan(plan *ModificationPlan) (*ExecutionResul
+ 	result := NewExecutionResult()
+ 	created := &createdRules{}
+ 
++	qerSnapshots, err := g.snapshotQERUpdates(
++		plan.UpdateQERs, plan.CreateQERs,
++	)
++	if err != nil {
++		return nil, err
++	}
++
+ 	for _, p := range plan.CreateFARs {
+ 		if err := gtp5gnl.CreateFAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
+ 			g.rollbackCreatedRules(plan, created)
+@@ -1819,6 +1960,13 @@ func (g *Gtp5g) ExecuteModificationPlan(plan *ModificationPlan) (*ExecutionResul
+ 		created.pdrs = append(created.pdrs, p)
+ 	}
+ 
++	if err := g.applyQERUpdates(qerSnapshots); err != nil {
++		g.rollbackCreatedRules(plan, created)
++		return nil, fmt.Errorf(
++			"ModificationPlan: QER update transaction failed: %w",
++			err,
++		)
++	}
+ 	// Remove/Update/Query operations are best-effort: all Create operations have
+ 	// already succeeded at this point, so a later failure here is logged and
+ 	// execution continues instead of rolling back the created rules.
+@@ -1867,12 +2015,6 @@ func (g *Gtp5g) ExecuteModificationPlan(plan *ModificationPlan) (*ExecutionResul
+ 		}
+ 	}
+ 
+-	for _, p := range plan.UpdateQERs {
+-		if err := gtp5gnl.UpdateQEROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
+-			g.log.Errorf("ExecuteModificationPlan: UpdateQER[%#x] failed: %v", p.QERID, err)
+-		}
+-	}
+-
+ 	for _, p := range plan.UpdateURRs {
+ 		rs, err := gtp5gnl.UpdateURROID(g.client, g.link.link, p.OID, p.Attrs)
+ 		if err != nil {

@@ -1,0 +1,253 @@
+diff --git a/include/qer.h b/include/qer.h
+index 20c7fe2..bbdc0fd 100644
+--- a/include/qer.h
++++ b/include/qer.h
+@@ -1,4 +1,5 @@
+ #ifndef __QER_H__
++#include <linux/rcupdate.h>
+ #define __QER_H__
+ 
+ #include <linux/kernel.h>
+@@ -43,7 +44,7 @@ struct qer {
+     struct net_device *dev;
+     struct rcu_head rcu_head;
+ 
+-    TrafficPolicer  *ul_policer, *dl_policer;  
++    TrafficPolicer __rcu *ul_policer, *dl_policer;
+ };
+ 
+ void qer_context_delete(struct qer *);
+diff --git a/include/trTCM.h b/include/trTCM.h
+index 0c20f38..cf893e3 100644
+--- a/include/trTCM.h
++++ b/include/trTCM.h
+@@ -1,4 +1,6 @@
+ #include <linux/ktime.h>
++#include <linux/rcupdate.h>
++#include <linux/spinlock.h>
+ 
+ typedef enum {
+     Green,
+@@ -18,8 +20,11 @@ typedef struct {
+     u64 refillTokenTime;
+ 
+     spinlock_t lock;
++    struct rcu_head rcu;
+ } TrafficPolicer;
+ 
+ TrafficPolicer* newTrafficPolicer(u64);
+ void refillTokens(TrafficPolicer*);
+ Color policePacket(TrafficPolicer*, int);
++
++void freeTrafficPolicerRCU(TrafficPolicer *);
+diff --git a/src/genl/genl_pdr.c b/src/genl/genl_pdr.c
+index 5d383f5..f2efc4b 100644
+--- a/src/genl/genl_pdr.c
++++ b/src/genl/genl_pdr.c
+@@ -486,7 +486,9 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+     // set qer with bit rate to pdr structure
+     for (i = 0; i < pdr->qer_num; i++) {
+         qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
+-        if (qer && qer->ul_policer!= NULL && qer->dl_policer!= NULL) {
++        if (qer &&
++            rcu_access_pointer(qer->ul_policer) != NULL &&
++            rcu_access_pointer(qer->dl_policer) != NULL) {
+             rcu_assign_pointer(pdr->qer_with_rate, qer);
+         }
+         // close the uplink gate when one of the QERs referenced by this PDR closes the gate
+diff --git a/src/genl/genl_qer.c b/src/genl/genl_qer.c
+index 68c37db..51f99de 100644
+--- a/src/genl/genl_qer.c
++++ b/src/genl/genl_qer.c
+@@ -68,10 +68,8 @@ int gtp5g_genl_add_qer(struct sk_buff *skb, struct genl_info *info)
+             goto out;
+         }
+         err = qer_fill(qer, gtp, info);
+-        if (err) {
+-            qer_context_delete(qer);
++        if (err)
+             goto out;
+-        }
+         goto out;
+     }
+ 
+@@ -152,14 +150,17 @@ int gtp5g_genl_del_qer(struct sk_buff *skb, struct genl_info *info)
+         return -ENOENT;
+     }
+ 
+-    // free QoS traffic policer 
+-    kfree(qer->ul_policer);
+-    qer->ul_policer = NULL;
+-    kfree(qer->dl_policer);
+-    qer->dl_policer = NULL;
+-    // set related PDR qer_with_rate to NULL
++    /* Detach PDR references before retiring the policers. */
+     set_pdr_qer_with_rate_null(qer, gtp);
+ 
++    freeTrafficPolicerRCU(
++        rcu_dereference_protected(qer->ul_policer, 1));
++    freeTrafficPolicerRCU(
++        rcu_dereference_protected(qer->dl_policer, 1));
++
++    RCU_INIT_POINTER(qer->ul_policer, NULL);
++    RCU_INIT_POINTER(qer->dl_policer, NULL);
++
+     qer_context_delete(qer);
+     rcu_read_unlock();
+ 
+@@ -294,6 +295,11 @@ static int qer_fill(struct qer *qer, struct gtp5g_dev *gtp, struct genl_info *in
+ {
+     struct nlattr *mbr_param_attrs[GTP5G_QER_MBR_ATTR_MAX + 1];
+     struct nlattr *gbr_param_attrs[GTP5G_QER_GBR_ATTR_MAX + 1];
++    TrafficPolicer *new_ul = NULL, *new_dl = NULL;
++    TrafficPolicer *old_ul, *old_dl;
++    u32 ul_high = 0, dl_high = 0;
++    u8 ul_low = 0, dl_low = 0;
++    bool update_ul = false, update_dl = false;
+ 
+     qer->id = nla_get_u32(info->attrs[GTP5G_QER_ID]);
+ 
+@@ -307,22 +313,48 @@ static int qer_fill(struct qer *qer, struct gtp5g_dev *gtp, struct genl_info *in
+         GTP5G_INF(NULL, "QER Gate Status (%x)", qer->ul_dl_gate);
+     }
+ 
+-    /* MBR */
++    /* MBR: allocate everything before publishing any new policer. */
+     if (info->attrs[GTP5G_QER_MBR] &&
+-        !nla_parse_nested(mbr_param_attrs, GTP5G_QER_MBR_ATTR_MAX, info->attrs[GTP5G_QER_MBR], NULL, NULL)) {
++        !nla_parse_nested(mbr_param_attrs, GTP5G_QER_MBR_ATTR_MAX,
++                          info->attrs[GTP5G_QER_MBR], NULL, NULL)) {
+         if (mbr_param_attrs[GTP5G_QER_MBR_UL_HIGH32] &&
+             mbr_param_attrs[GTP5G_QER_MBR_UL_LOW8]) {
+-            qer->mbr.ul_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_UL_HIGH32]);
+-            qer->mbr.ul_low  = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_UL_LOW8]);
+-            qer->ul_mbr = concat_bit_rate(qer->mbr.ul_high, qer->mbr.ul_low);
+-            qer->ul_policer = newTrafficPolicer(qer->ul_mbr);
++            ul_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_UL_HIGH32]);
++            ul_low = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_UL_LOW8]);
++            new_ul = newTrafficPolicer(concat_bit_rate(ul_high, ul_low));
++            if (!new_ul)
++                return -ENOMEM;
++            update_ul = true;
+         }
++
+         if (mbr_param_attrs[GTP5G_QER_MBR_DL_HIGH32] &&
+             mbr_param_attrs[GTP5G_QER_MBR_DL_LOW8]) {
+-            qer->mbr.dl_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_DL_HIGH32]);
+-            qer->mbr.dl_low  = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_DL_LOW8]);
+-            qer->dl_mbr = concat_bit_rate(qer->mbr.dl_high, qer->mbr.dl_low);
+-            qer->dl_policer = newTrafficPolicer(qer->dl_mbr);
++            dl_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_DL_HIGH32]);
++            dl_low = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_DL_LOW8]);
++            new_dl = newTrafficPolicer(concat_bit_rate(dl_high, dl_low));
++            if (!new_dl) {
++                kfree(new_ul);
++                return -ENOMEM;
++            }
++            update_dl = true;
++        }
++
++        if (update_ul) {
++            old_ul = rcu_dereference_protected(qer->ul_policer, 1);
++            qer->mbr.ul_high = ul_high;
++            qer->mbr.ul_low = ul_low;
++            qer->ul_mbr = concat_bit_rate(ul_high, ul_low);
++            rcu_assign_pointer(qer->ul_policer, new_ul);
++            freeTrafficPolicerRCU(old_ul);
++        }
++
++        if (update_dl) {
++            old_dl = rcu_dereference_protected(qer->dl_policer, 1);
++            qer->mbr.dl_high = dl_high;
++            qer->mbr.dl_low = dl_low;
++            qer->dl_mbr = concat_bit_rate(dl_high, dl_low);
++            rcu_assign_pointer(qer->dl_policer, new_dl);
++            freeTrafficPolicerRCU(old_dl);
+         }
+     }
+ 
+diff --git a/src/gtpu/encap.c b/src/gtpu/encap.c
+index 233e7c5..2838b1e 100644
+--- a/src/gtpu/encap.c
++++ b/src/gtpu/encap.c
+@@ -851,17 +851,17 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+     if (gtp1->type == GTPV1_MSG_TYPE_TPDU)
+         volume_mbqe = ip4_rm_header(skb, hdrlen);
+ 
++    rcu_read_lock();
+     qer_with_rate = rcu_dereference(pdr->qer_with_rate);
+-    if (qer_with_rate != NULL){
+-        if (is_uplink(pdr)) {
+-            tp = qer_with_rate->ul_policer;
+-        } else if (is_downlink(pdr)) {
+-            tp = qer_with_rate->dl_policer;
+-        }
++    if (qer_with_rate != NULL) {
++        if (is_uplink(pdr))
++            tp = rcu_dereference(qer_with_rate->ul_policer);
++        else if (is_downlink(pdr))
++            tp = rcu_dereference(qer_with_rate->dl_policer);
+     }
+-    if (get_qos_enable() && tp != NULL) {
++    if (get_qos_enable() && tp != NULL)
+         color = policePacket(tp, volume_mbqe);
+-    }
++    rcu_read_unlock();
+     if (color == Red) {
+         volume = 0;
+     } else {
+@@ -1059,17 +1059,17 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
+ 
+     volume_mbqe = ip4_rm_header(skb, 0);
+ 
++    rcu_read_lock();
+     qer_with_rate = rcu_dereference(pdr->qer_with_rate);
+-    if (qer_with_rate != NULL){
+-        if (is_uplink(pdr)) {
+-            tp = qer_with_rate->ul_policer;
+-        } else if (is_downlink(pdr)) {
+-            tp = qer_with_rate->dl_policer;
+-        }
++    if (qer_with_rate != NULL) {
++        if (is_uplink(pdr))
++            tp = rcu_dereference(qer_with_rate->ul_policer);
++        else if (is_downlink(pdr))
++            tp = rcu_dereference(qer_with_rate->dl_policer);
+     }
+-    if (get_qos_enable() && tp != NULL) {
++    if (get_qos_enable() && tp != NULL)
+         color = policePacket(tp, volume_mbqe);
+-    }
++    rcu_read_unlock();
+     if (color == Red) {
+         volume = 0;
+     } else {
+diff --git a/src/gtpu/trTCM.c b/src/gtpu/trTCM.c
+index 14b3985..884a935 100644
+--- a/src/gtpu/trTCM.c
++++ b/src/gtpu/trTCM.c
+@@ -12,7 +12,7 @@
+ #define BURST_DURATION 200 // ms
+ 
+ TrafficPolicer* newTrafficPolicer(u64 kbitRate) {
+-    TrafficPolicer* p = (TrafficPolicer*)kmalloc(sizeof(TrafficPolicer), GFP_KERNEL);
++    TrafficPolicer* p = (TrafficPolicer*)kmalloc(sizeof(TrafficPolicer), GFP_ATOMIC);
+     if (p == NULL) {
+         GTP5G_ERR(NULL, "traffic policer memory allocation error\n");
+         return NULL;
+@@ -95,3 +95,15 @@ Color policePacket(TrafficPolicer* p, int pktLen) {
+     spin_unlock(&p->lock); 
+     return Red;
+ }
++
++static void traffic_policer_free_rcu(struct rcu_head *head)
++{
++    TrafficPolicer *p = container_of(head, TrafficPolicer, rcu);
++    kfree(p);
++}
++
++void freeTrafficPolicerRCU(TrafficPolicer *p)
++{
++    if (p)
++        call_rcu(&p->rcu, traffic_policer_free_rcu);
++}
