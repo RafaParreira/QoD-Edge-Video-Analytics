@@ -11,3 +11,11 @@ Patches experimentais para atualização dinâmica de QoS/QER.
 Kernel utilizado nos experimentos: 5.4.0-216-generic.
 
 Os patches devem ser aplicados sobre os respectivos commits-base.
+
+## PCF
+- Repositório: free5GC PCF
+- Commit-base: eb57557fbe21e29ffccdb994a4c18fe6a8d2aecd
+- OpenAPI: github.com/free5gc/openapi v1.3.0
+- Dependência OpenAPI modificada: third_party/openapi
+- Patch OpenAPI: free5gc/pcf/0001-add-explicit-5qi-to-media-component.patch
+- Patch PCF: free5gc/pcf/0002-pcf-app-session-dynamic-qos.patch

@@ -1,0 +1,10 @@
+--- a/models/model_pcf_pol_auth_media_component.go
++++ b/models/model_pcf_pol_auth_media_component.go
+@@ -78,6 +78,7 @@
+ 	MedSubComps map[string]Pcf_PolAuth_MediaSubComponent `json:"medSubComps,omitempty" yaml:"medSubComps,omitempty" bson:"medSubComps,omitempty"`
+ 
+ 	MedType Pcf_PolAuth_MediaType `json:"medType,omitempty" yaml:"medType,omitempty" bson:"medType,omitempty"`
++	Var5qi  int32                 `json:"5qi,omitempty" yaml:"5qi,omitempty" bson:"5qi,omitempty"`
+ 
+ 	// String representing a bit rate; the prefixes follow the standard symbols from The
+ 	// International System of Units, and represent x1000 multipliers, with the exception that

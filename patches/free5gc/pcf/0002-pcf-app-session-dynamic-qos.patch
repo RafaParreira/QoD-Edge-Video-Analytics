@@ -1,0 +1,53 @@
+diff --git a/go.mod b/go.mod
+index 0f285c6..a9976a2 100644
+--- a/go.mod
++++ b/go.mod
+@@ -86,3 +86,5 @@ require (
+ 	google.golang.org/protobuf v1.36.1 // indirect
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ )
++
++replace github.com/free5gc/openapi => ../../third_party/openapi
+diff --git a/internal/sbi/processor/policyauthorization.go b/internal/sbi/processor/policyauthorization.go
+index 0f8ad41..1c4f94a 100644
+--- a/internal/sbi/processor/policyauthorization.go
++++ b/internal/sbi/processor/policyauthorization.go
+@@ -223,7 +223,9 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
+ 			var routeReq *models.Pcf_PolAuth_AfRoutingRequirement
+ 			// TODO: use specific algorithm instead of default, details in subsclause 7.3.3 of TS 29513
+ 			var var5qi int32 = 9
+-			if medComp.MedType != "" {
++			if medComp.Var5qi != 0 {
++				var5qi = medComp.Var5qi
++			} else if medComp.MedType != "" {
+ 				var5qi = util.MediaTypeTo5qiMap[medComp.MedType]
+ 			}
+ 
+@@ -277,7 +279,7 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
+ 				var qosData models.Pcf_SMPolCtrl_QosData
+ 				for _, qosID := range pccRule.RefQosData {
+ 					qosData = *smPolicy.PolicyDecision.QosDecs[qosID]
+-					if qosData.Var5qi == var5qi && qosData.Var5qi <= 4 {
++					if qosData.Var5qi == var5qi {
+ 						var ul, dl bool
+ 						qosData, ul, dl = updateQosInMedComp(*smPolicy.PolicyDecision.QosDecs[qosID], &medComp)
+ 						if problemDetails := modifyRemainBitRate(smPolicy, &qosData, ul, dl); problemDetails != nil {
+diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
+index 491c07a..53e813d 100644
+--- a/internal/sbi/processor/smpolicy.go
++++ b/internal/sbi/processor/smpolicy.go
+@@ -290,12 +290,13 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 				logger.SmPolicyLog.Errorf("Error occurs when encoding flow despcription: %s\n", err)
+ 			}
+ 
++			appID, _ := flowRule["afAppId"].(string)
+ 			pccRule := util.CreatePccRule(smPolicyData.PccRuleIdGenerator, precedence, []models.Pcf_SMPolCtrl_FlowInformation{
+ 				{
+ 					FlowDescription: FlowDescriptionStr,
+ 					FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_DOWNLINK,
+ 				},
+-			}, "")
++			}, appID)
+ 
+ 			filterCharging := bson.M{
+ 				"ueId":   ue.Supi,
