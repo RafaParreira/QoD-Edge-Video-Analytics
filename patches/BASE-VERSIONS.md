@@ -19,3 +19,17 @@ Os patches devem ser aplicados sobre os respectivos commits-base.
 - Dependência OpenAPI modificada: third_party/openapi
 - Patch OpenAPI: free5gc/pcf/0001-add-explicit-5qi-to-media-component.patch
 - Patch PCF: free5gc/pcf/0002-pcf-app-session-dynamic-qos.patch
+
+## Reprodução dos patches PCF
+
+Dependências:
+- PCF no commit-base `eb57557fbe21e29ffccdb994a4c18fe6a8d2aecd`.
+- OpenAPI `github.com/free5gc/openapi v1.3.0`, copiada para `third_party/openapi`.
+
+Aplicação, a partir da raiz do repositório experimental:
+1. Aplicar `0001-add-explicit-5qi-to-media-component.patch` em `third_party/openapi`.
+2. Aplicar `0002-pcf-app-session-dynamic-qos.patch` em `NFs/pcf`.
+3. Executar `GOWORK=off go test -count=1 ./...` no diretório `NFs/pcf`.
+
+A cópia local `third_party/openapi` é preparada durante a reprodução e não
+é versionada neste repositório.

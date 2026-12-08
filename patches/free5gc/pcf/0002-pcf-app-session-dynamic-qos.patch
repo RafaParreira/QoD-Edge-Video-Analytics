@@ -33,10 +33,66 @@ index 0f8ad41..1c4f94a 100644
  						qosData, ul, dl = updateQosInMedComp(*smPolicy.PolicyDecision.QosDecs[qosID], &medComp)
  						if problemDetails := modifyRemainBitRate(smPolicy, &qosData, ul, dl); problemDetails != nil {
 diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
-index 491c07a..53e813d 100644
+index 491c07a..49a1d6c 100644
 --- a/internal/sbi/processor/smpolicy.go
 +++ b/internal/sbi/processor/smpolicy.go
-@@ -290,12 +290,13 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+@@ -2,6 +2,7 @@ package processor
+ 
+ import (
+ 	"fmt"
++	"math"
+ 	"net/http"
+ 	"strconv"
+ 	"strings"
+@@ -182,6 +183,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 	// get qos flows from databases
+ 	for _, qosFlow := range qosFlowInterface {
+ 		qosData := newQosDataWithQosFlowMap(qosFlow)
++		if qosData == nil {
++			continue
++		}
+ 		if decision.QosDecs == nil {
+ 			decision.QosDecs = make(map[string]*models.Pcf_SMPolCtrl_QosData)
+ 		}
+@@ -253,7 +257,36 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 	logger.SmPolicyLog.Traceln("FlowRules for ueId:", ue.Supi, "snssai:", util.SnssaiModelsToHex(*request.SliceInfo))
+ 	for i, flowRule := range flowRulesInterface {
+ 		logger.SmPolicyLog.Tracef("flowRule %d: %s\n", i, util.MarshToJsonString(flowRule))
+-		precedence := int32(flowRule["precedence"].(float64))
++		precedenceValue, err := qosFlowNumericValue(flowRule["precedence"], "precedence")
++		if err != nil {
++			logger.SmPolicyLog.Errorf("Invalid flow rule precedence: %v", err)
++			continue
++		}
++		if precedenceValue < 0 || precedenceValue > 2147483647 {
++			logger.SmPolicyLog.Errorf("Flow rule precedence out of int32 range: %d", precedenceValue)
++			continue
++		}
++		precedence := int32(precedenceValue)
++
++		qosRefValue, err := qosFlowNumericValue(flowRule["qosRef"], "qosRef")
++		if err != nil {
++			logger.SmPolicyLog.Errorf("Invalid flow rule qosRef: %v", err)
++			continue
++		}
++		if qosRefValue < 0 {
++			logger.SmPolicyLog.Errorf("Negative flow rule qosRef: %d", qosRefValue)
++			continue
++		}
++		qosRef := strconv.FormatInt(qosRefValue, 10)
++
++		if decision.QosDecs == nil || decision.QosDecs[qosRef] == nil {
++			logger.SmPolicyLog.Errorf(
++				"Flow rule references unknown QoS data: qosRef=%s",
++				qosRef,
++			)
++			continue
++		}
++
+ 		if val, ok := flowRule["filter"].(string); ok {
+ 			tokens := strings.Split(val, " ")
+ 
+@@ -290,12 +323,13 @@ func (p *Processor) HandleCreateSmPolicyRequest(
  				logger.SmPolicyLog.Errorf("Error occurs when encoding flow despcription: %s\n", err)
  			}
  
@@ -51,3 +107,67 @@ index 491c07a..53e813d 100644
  
  			filterCharging := bson.M{
  				"ueId":   ue.Supi,
+@@ -350,7 +384,6 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 				}
+ 				ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
+ 			}
+-			qosRef := strconv.Itoa(int(flowRule["qosRef"].(float64)))
+ 			util.SetPccRuleRelatedByQosRef(&decision, pccRule, qosRef)
+ 			smPolicyData.PccRuleIdGenerator++
+ 		}
+@@ -490,12 +523,53 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 	c.JSON(http.StatusCreated, decision)
+ }
+ 
++func qosFlowNumericValue(value interface{}, field string) (int64, error) {
++	switch v := value.(type) {
++	case int:
++		return int64(v), nil
++	case int32:
++		return int64(v), nil
++	case int64:
++		return v, nil
++	case float64:
++		if math.IsNaN(v) || math.IsInf(v, 0) {
++			return 0, fmt.Errorf("%s has non-finite value %v", field, v)
++		}
++		if v < -9223372036854775808.0 || v >= 9223372036854775808.0 {
++			return 0, fmt.Errorf("%s is outside int64 range: %v", field, v)
++		}
++		if v != math.Trunc(v) {
++			return 0, fmt.Errorf("%s has non-integer value %v", field, v)
++		}
++		return int64(v), nil
++	default:
++		return 0, fmt.Errorf("%s has unsupported numeric type %T", field, value)
++	}
++}
++
+ func newQosDataWithQosFlowMap(qosFlow map[string]interface{}) *models.Pcf_SMPolCtrl_QosData {
++	qosRef, err := qosFlowNumericValue(qosFlow["qosRef"], "qosRef")
++	if err != nil {
++		logger.SmPolicyLog.Errorf("Invalid QoS flow: %v", err)
++		return nil
++	}
++
++	fiveQi, err := qosFlowNumericValue(qosFlow["5qi"], "5qi")
++	if err != nil {
++		logger.SmPolicyLog.Errorf("Invalid QoS flow: %v", err)
++		return nil
++	}
++	if fiveQi < 0 || fiveQi > 255 {
++		logger.SmPolicyLog.Errorf("Invalid 5QI value: %d (expected 0..255)", fiveQi)
++		return nil
++	}
++
+ 	qosData := &models.Pcf_SMPolCtrl_QosData{
+-		QosId:  strconv.Itoa(int(qosFlow["qosRef"].(float64))),
++		QosId:  strconv.FormatInt(qosRef, 10),
+ 		Qnc:    false,
+-		Var5qi: int32(qosFlow["5qi"].(float64)),
++		Var5qi: int32(fiveQi),
+ 	}
++
+ 	if qosFlow["mbrUL"] != nil {
+ 		qosData.MaxbrUl = qosFlow["mbrUL"].(string)
+ 	}
