@@ -8,11 +8,118 @@ index 0f285c6..a9976a2 100644
  )
 +
 +replace github.com/free5gc/openapi => ../../third_party/openapi
+diff --git a/internal/context/ue.go b/internal/context/ue.go
+index d1644e7..39d3ee6 100644
+--- a/internal/context/ue.go
++++ b/internal/context/ue.go
+@@ -175,6 +175,28 @@ func (ue *UeContext) NewUeSmPolicyData(
+ 	return &data
+ }
+ 
++// qosDataReferencedByAnotherPccRule checks whether another PCC rule
++// still references the given QoS data.
++func (policy *UeSmPolicyData) qosDataReferencedByAnotherPccRule(
++	qosDataID string, excludedPccRuleID string,
++) bool {
++	if policy.PolicyDecision == nil {
++		return false
++	}
++
++	for ruleID, rule := range policy.PolicyDecision.PccRules {
++		if ruleID == excludedPccRuleID || rule == nil {
++			continue
++		}
++		for _, refID := range rule.RefQosData {
++			if refID == qosDataID {
++				return true
++			}
++		}
++	}
++	return false
++}
++
+ // Remove Pcc rule which PccRuleId in the policy
+ func (
+ 	policy *UeSmPolicyData) RemovePccRule(pccRuleId string, deletedSmPolicyDec *models.Pcf_SMPolCtrl_SmPolicyDecision,
+@@ -194,15 +216,31 @@ func (
+ 			delete(policy.PackFiltMapToPccRuleId, info.PackFiltId)
+ 		}
+ 		for _, id := range rule.RefQosData {
+-			if decision.QosDecs != nil {
+-				policy.IncreaseRemainGBR(id)
+-				delete(decision.QosDecs, id)
+-				if len(decision.QosDecs) == 0 {
+-					decision.QosDecs = nil
+-				}
+-			} else {
++			if decision.QosDecs == nil {
+ 				break
+ 			}
++			if _, exists := decision.QosDecs[id]; !exists {
++				continue
++			}
++
++			// Preserve QoS data while another PCC rule references it.
++			if policy.qosDataReferencedByAnotherPccRule(id, pccRuleId) {
++				continue
++			}
++
++			policy.IncreaseRemainGBR(id)
++			delete(decision.QosDecs, id)
++
++			if deletedSmPolicyDec != nil {
++				if deletedSmPolicyDec.QosDecs == nil {
++					deletedSmPolicyDec.QosDecs = make(map[string]*models.Pcf_SMPolCtrl_QosData)
++				}
++				deletedSmPolicyDec.QosDecs[id] = nil
++			}
++
++			if len(decision.QosDecs) == 0 {
++				decision.QosDecs = nil
++			}
+ 		}
+ 		if rule.RefCondData != "" {
+ 			if decision.Conds != nil {
 diff --git a/internal/sbi/processor/policyauthorization.go b/internal/sbi/processor/policyauthorization.go
-index 0f8ad41..1c4f94a 100644
+index 0f8ad41..8466287 100644
 --- a/internal/sbi/processor/policyauthorization.go
 +++ b/internal/sbi/processor/policyauthorization.go
-@@ -223,7 +223,9 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
+@@ -49,19 +49,21 @@ func transferMedCompRmToMedComp(medCompRm *models.Pcf_PolAuth_MediaComponentRm)
+ 		medSubComps[id] = models.Pcf_PolAuth_MediaSubComponent(*medSubCompRm)
+ 	}
+ 	medComp := models.Pcf_PolAuth_MediaComponent{
+-		AfAppId:     medCompRm.AfAppId,
+-		AfRoutReq:   transferAfRoutReqRmToAfRoutReq(medCompRm.AfRoutReq),
+-		ContVer:     medCompRm.ContVer,
+-		Codecs:      medCompRm.Codecs,
+-		FStatus:     medCompRm.FStatus,
+-		MarBwDl:     medCompRm.MarBwDl,
+-		MarBwUl:     medCompRm.MarBwUl,
+-		MedCompN:    medCompRm.MedCompN,
+-		MedSubComps: medSubComps,
+-		MedType:     medCompRm.MedType,
+-		MirBwDl:     medCompRm.MirBwDl,
+-		MirBwUl:     medCompRm.MirBwUl,
+-		ResPrio:     medCompRm.ResPrio,
++		AfAppId:      medCompRm.AfAppId,
++		AfRoutReq:    transferAfRoutReqRmToAfRoutReq(medCompRm.AfRoutReq),
++		QosReference: medCompRm.QosReference,
++		Var5qi:       medCompRm.Var5qi,
++		ContVer:      medCompRm.ContVer,
++		Codecs:       medCompRm.Codecs,
++		FStatus:      medCompRm.FStatus,
++		MarBwDl:      medCompRm.MarBwDl,
++		MarBwUl:      medCompRm.MarBwUl,
++		MedCompN:     medCompRm.MedCompN,
++		MedSubComps:  medSubComps,
++		MedType:      medCompRm.MedType,
++		MirBwDl:      medCompRm.MirBwDl,
++		MirBwUl:      medCompRm.MirBwUl,
++		ResPrio:      medCompRm.ResPrio,
+ 	}
+ 	return &medComp
+ }
+@@ -223,7 +225,9 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
  			var routeReq *models.Pcf_PolAuth_AfRoutingRequirement
  			// TODO: use specific algorithm instead of default, details in subsclause 7.3.3 of TS 29513
  			var var5qi int32 = 9
@@ -23,17 +130,182 @@ index 0f8ad41..1c4f94a 100644
  				var5qi = util.MediaTypeTo5qiMap[medComp.MedType]
  			}
  
-@@ -277,7 +279,7 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
- 				var qosData models.Pcf_SMPolCtrl_QosData
+@@ -596,7 +600,43 @@ func (p *Processor) HandleModAppSessionContext(
+ 				return
+ 			}
+ 			medComp := transferMedCompRmToMedComp(medCompRm)
+-			removeMediaComp(appSession, compN)
++
++			if !zero.IsZero(medComp) && medComp.QosReference != "" {
++				if medComp.MedSubComps != nil {
++					problemDetail := util.GetProblemDetail(
++						"qosReference is supported only with AfAppId media components",
++						util.ERROR_REQUEST_PARAMETERS,
++					)
++					c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++					c.JSON(int(problemDetail.Status), problemDetail)
++					return
++				}
++
++				qosData := smPolicy.PolicyDecision.QosDecs[medComp.QosReference]
++				if qosData == nil {
++					problemDetail := util.GetProblemDetail(
++						"qosReference does not identify an existing QoS Data",
++						util.ERROR_REQUEST_PARAMETERS,
++					)
++					c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++					c.JSON(int(problemDetail.Status), problemDetail)
++					return
++				}
++
++				if medComp.Var5qi != 0 && medComp.Var5qi != qosData.Var5qi {
++					problemDetail := util.GetProblemDetail(
++						"5qi does not match the QoS Data identified by qosReference",
++						util.ERROR_REQUEST_PARAMETERS,
++					)
++					c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++					c.JSON(int(problemDetail.Status), problemDetail)
++					return
++				}
++				medComp.Var5qi = qosData.Var5qi
++			} else {
++				removeMediaComp(appSession, compN)
++			}
++
+ 			if zero.IsZero(medComp) {
+ 				// remove MediaComp(media Comp is null)
+ 				continue
+@@ -607,8 +647,18 @@ func (p *Processor) HandleModAppSessionContext(
+ 			var routeReq *models.Pcf_PolAuth_AfRoutingRequirement
+ 			// TODO: use specific algorithm instead of default, details in subsclause 7.3.3 of TS 29513
+ 			var var5qi int32 = 9
+-			if medComp.MedType != "" {
+-				var5qi = util.MediaTypeTo5qiMap[medComp.MedType]
++			if medComp.Var5qi != 0 {
++				var5qi = medComp.Var5qi
++			} else if medComp.MedType != "" {
++				if mapped5qi, ok := util.MediaTypeTo5qiMap[medComp.MedType]; ok {
++					var5qi = mapped5qi
++				}
++			}
++			if var5qi < 0 || var5qi > 255 {
++				problemDetail := util.GetProblemDetail("Invalid 5qi value", util.ERROR_REQUEST_PARAMETERS)
++				c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++				c.JSON(int(problemDetail.Status), problemDetail)
++				return
+ 			}
+ 			if medComp.MedSubComps != nil {
+ 				for _, medSubComp := range medComp.MedSubComps {
+@@ -643,32 +693,37 @@ func (p *Processor) HandleModAppSessionContext(
+ 			pccRule = util.GetPccRuleByAfAppId(smPolicy.PolicyDecision.PccRules, appID)
+ 			if pccRule == nil { // create new pcc rule
+ 				pccRule = util.CreatePccRule(smPolicy.PccRuleIdGenerator, precedence, nil, appID)
+-				// Set QoS Data
+-				// TODO: use real arp
+-				qosData := util.CreateQosData(smPolicy.PccRuleIdGenerator, var5qi, 8)
+-				if var5qi <= 4 {
+-					// update Qos Data according to request BitRate
+-					var ul, dl bool
+-					qosData, ul, dl = updateQosInMedComp(qosData, medComp)
+-					if problemDetail := modifyRemainBitRate(smPolicy, &qosData, ul, dl); problemDetail != nil {
+-						c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+-						c.JSON(int(problemDetail.Status), problemDetail)
+-						return
++
++				if medComp.QosReference == "" {
++					// Create QoS Data only when no existing QoS reference was supplied.
++					qosData := util.CreateQosData(smPolicy.PccRuleIdGenerator, var5qi, 8)
++					if var5qi <= 4 {
++						var ul, dl bool
++						qosData, ul, dl = updateQosInMedComp(qosData, medComp)
++						if problemDetail := modifyRemainBitRate(smPolicy, &qosData, ul, dl); problemDetail != nil {
++							c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++							c.JSON(int(problemDetail.Status), problemDetail)
++							return
++						}
+ 					}
++					util.SetPccRuleRelatedData(smPolicy.PolicyDecision, pccRule, nil, &qosData, nil, nil)
+ 				}
+-				util.SetPccRuleRelatedData(smPolicy.PolicyDecision, pccRule, nil, &qosData, nil, nil)
++
+ 				smPolicy.PccRuleIdGenerator++
+ 				if precedence < Precedence_Maximum {
+ 					precedence++
+ 				}
+-			} else {
+-				// update qos
+-				var qosData models.Pcf_SMPolCtrl_QosData
++			} else if medComp.QosReference == "" {
++				// Update QoS only when the request does not reuse a QoS reference.
  				for _, qosID := range pccRule.RefQosData {
- 					qosData = *smPolicy.PolicyDecision.QosDecs[qosID]
--					if qosData.Var5qi == var5qi && qosData.Var5qi <= 4 {
-+					if qosData.Var5qi == var5qi {
+-					qosData = *smPolicy.PolicyDecision.QosDecs[qosID]
++					qosDataPtr := smPolicy.PolicyDecision.QosDecs[qosID]
++					if qosDataPtr == nil {
++						continue
++					}
++					qosData := *qosDataPtr
+ 					if qosData.Var5qi == var5qi && qosData.Var5qi <= 4 {
  						var ul, dl bool
- 						qosData, ul, dl = updateQosInMedComp(*smPolicy.PolicyDecision.QosDecs[qosID], &medComp)
- 						if problemDetails := modifyRemainBitRate(smPolicy, &qosData, ul, dl); problemDetails != nil {
+-						qosData, ul, dl = updateQosInMedComp(*smPolicy.PolicyDecision.QosDecs[qosID], medComp)
++						qosData, ul, dl = updateQosInMedComp(qosData, medComp)
+ 						if problemDetail := modifyRemainBitRate(smPolicy, &qosData, ul, dl); problemDetail != nil {
+ 							c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+ 							c.JSON(int(problemDetail.Status), problemDetail)
+@@ -682,6 +737,37 @@ func (p *Processor) HandleModAppSessionContext(
+ 			if traffRoutSupp {
+ 				pccRule = provisioningOfTrafficRoutingInfo(smPolicy, appID, routeReq, medComp.FStatus)
+ 			}
++
++			if medComp.QosReference != "" {
++				hasReference := false
++				for _, qosID := range pccRule.RefQosData {
++					if qosID == medComp.QosReference {
++						hasReference = true
++						break
++					}
++				}
++				if !hasReference {
++					if len(pccRule.RefQosData) > 0 {
++						problemDetail := util.GetProblemDetail(
++							"Existing PCC Rule references a different QoS Data",
++							util.REQUESTED_SERVICE_NOT_AUTHORIZED,
++						)
++						c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++						c.JSON(int(problemDetail.Status), problemDetail)
++						return
++					}
++					util.SetPccRuleRelatedByQosRef(
++						smPolicy.PolicyDecision, pccRule, medComp.QosReference,
++					)
++				}
++			}
++
++			if appSessCtx.AscReqData.MedComponents == nil {
++				appSessCtx.AscReqData.MedComponents =
++					make(map[string]models.Pcf_PolAuth_MediaComponent)
++			}
++			appSessCtx.AscReqData.MedComponents[compN] = *medComp
++
+ 			key := fmt.Sprintf("%d", medComp.MedCompN)
+ 			relatedPccRuleIds[key] = pccRule.PccRuleId
+ 			updateSMpolicy = true
+@@ -707,9 +793,12 @@ func (p *Processor) HandleModAppSessionContext(
+ 		updateSMpolicy = true
+ 	}
+ 
+-	// Merge Original PccRuleId and new
++	// Merge Original PccRuleId and new.
++	// Preserve associations recalculated during this update.
+ 	for key, pccRuleID := range appSession.RelatedPccRuleIds {
+-		relatedPccRuleIds[key] = pccRuleID
++		if _, exists := relatedPccRuleIds[key]; !exists {
++			relatedPccRuleIds[key] = pccRuleID
++		}
+ 	}
+ 
+ 	if appSessionContextUpdateData.EvSubsc != nil {
 diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
-index 491c07a..49a1d6c 100644
+index 491c07a..abf6e50 100644
 --- a/internal/sbi/processor/smpolicy.go
 +++ b/internal/sbi/processor/smpolicy.go
 @@ -2,6 +2,7 @@ package processor
@@ -115,7 +387,7 @@ index 491c07a..49a1d6c 100644
  			util.SetPccRuleRelatedByQosRef(&decision, pccRule, qosRef)
  			smPolicyData.PccRuleIdGenerator++
  		}
-@@ -490,12 +523,53 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+@@ -490,23 +523,73 @@ func (p *Processor) HandleCreateSmPolicyRequest(
  	c.JSON(http.StatusCreated, decision)
  }
  
@@ -144,30 +416,140 @@ index 491c07a..49a1d6c 100644
 +}
 +
  func newQosDataWithQosFlowMap(qosFlow map[string]interface{}) *models.Pcf_SMPolCtrl_QosData {
+-	qosData := &models.Pcf_SMPolCtrl_QosData{
+-		QosId:  strconv.Itoa(int(qosFlow["qosRef"].(float64))),
+-		Qnc:    false,
+-		Var5qi: int32(qosFlow["5qi"].(float64)),
 +	qosRef, err := qosFlowNumericValue(qosFlow["qosRef"], "qosRef")
 +	if err != nil {
 +		logger.SmPolicyLog.Errorf("Invalid QoS flow: %v", err)
 +		return nil
-+	}
+ 	}
+-	if qosFlow["mbrUL"] != nil {
+-		qosData.MaxbrUl = qosFlow["mbrUL"].(string)
 +
 +	fiveQi, err := qosFlowNumericValue(qosFlow["5qi"], "5qi")
 +	if err != nil {
 +		logger.SmPolicyLog.Errorf("Invalid QoS flow: %v", err)
 +		return nil
-+	}
+ 	}
+-	if qosFlow["mbrDL"] != nil {
+-		qosData.MaxbrDl = qosFlow["mbrDL"].(string)
 +	if fiveQi < 0 || fiveQi > 255 {
 +		logger.SmPolicyLog.Errorf("Invalid 5QI value: %d (expected 0..255)", fiveQi)
 +		return nil
-+	}
+ 	}
+-	if qosFlow["gbrUL"] != nil {
+-		qosData.GbrUl = qosFlow["gbrUL"].(string)
 +
- 	qosData := &models.Pcf_SMPolCtrl_QosData{
--		QosId:  strconv.Itoa(int(qosFlow["qosRef"].(float64))),
++	qosData := &models.Pcf_SMPolCtrl_QosData{
 +		QosId:  strconv.FormatInt(qosRef, 10),
- 		Qnc:    false,
--		Var5qi: int32(qosFlow["5qi"].(float64)),
++		Qnc:    false,
 +		Var5qi: int32(fiveQi),
  	}
+-	if qosFlow["gbrDL"] != nil {
+-		qosData.GbrDl = qosFlow["gbrDL"].(string)
 +
- 	if qosFlow["mbrUL"] != nil {
- 		qosData.MaxbrUl = qosFlow["mbrUL"].(string)
++	for field, target := range map[string]*string{
++		"mbrUL": &qosData.MaxbrUl,
++		"mbrDL": &qosData.MaxbrDl,
++		"gbrUL": &qosData.GbrUl,
++		"gbrDL": &qosData.GbrDl,
++	} {
++		value := qosFlow[field]
++		if value == nil {
++			continue
++		}
++
++		strValue, ok := value.(string)
++		if !ok {
++			logger.SmPolicyLog.Errorf(
++				"Invalid QoS flow field %s: expected string, got %T",
++				field, value,
++			)
++			return nil
++		}
++		*target = strValue
  	}
+ 
+ 	return qosData
+diff --git a/internal/context/ue_qos_reference_test.go b/internal/context/ue_qos_reference_test.go
+new file mode 100644
+index 0000000..b765ae6
+--- /dev/null
++++ b/internal/context/ue_qos_reference_test.go
+@@ -0,0 +1,74 @@
++package context
++
++import (
++	"testing"
++
++	"github.com/free5gc/openapi/models"
++)
++
++func TestRemovePccRulePreservesSharedQosData(t *testing.T) {
++	qosID := "3"
++
++	policy := &UeSmPolicyData{
++		PolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{
++			PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
++				"rule-1": {RefQosData: []string{qosID}},
++				"rule-2": {RefQosData: []string{qosID}},
++			},
++			QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{
++				qosID: {QosId: qosID, Var5qi: 8},
++			},
++		},
++	}
++
++	if err := policy.RemovePccRule("rule-1", nil); err != nil {
++		t.Fatalf("RemovePccRule returned error: %v", err)
++	}
++
++	if _, exists := policy.PolicyDecision.QosDecs[qosID]; !exists {
++		t.Fatal("shared QoS data was incorrectly removed")
++	}
++
++	if _, exists := policy.PolicyDecision.PccRules["rule-1"]; exists {
++		t.Fatal("removed PCC rule still exists")
++	}
++
++	if _, exists := policy.PolicyDecision.PccRules["rule-2"]; !exists {
++		t.Fatal("remaining PCC rule was incorrectly removed")
++	}
++}
++
++func TestRemovePccRuleDeletesUnreferencedQosData(t *testing.T) {
++	qosID := "3"
++
++	policy := &UeSmPolicyData{
++		PolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{
++			PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
++				"rule-1": {RefQosData: []string{qosID}},
++			},
++			QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{
++				qosID: {QosId: qosID, Var5qi: 8},
++			},
++		},
++	}
++
++	deletedDecision := &models.Pcf_SMPolCtrl_SmPolicyDecision{}
++
++	if err := policy.RemovePccRule("rule-1", deletedDecision); err != nil {
++		t.Fatalf("RemovePccRule returned error: %v", err)
++	}
++
++	if policy.PolicyDecision.QosDecs != nil {
++		if _, exists := policy.PolicyDecision.QosDecs[qosID]; exists {
++			t.Fatal("unreferenced QoS data was not removed")
++		}
++	}
++
++	if deletedDecision.QosDecs == nil {
++		t.Fatal("QoS deletion was not recorded in deleted policy decision")
++	}
++
++	if value, exists := deletedDecision.QosDecs[qosID]; !exists || value != nil {
++		t.Fatal("QoS deletion was not represented as a nil entry")
++	}
++}

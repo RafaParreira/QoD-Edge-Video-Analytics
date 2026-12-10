@@ -33,3 +33,14 @@ Aplicação, a partir da raiz do repositório experimental:
 
 A cópia local `third_party/openapi` é preparada durante a reprodução e não
 é versionada neste repositório.
+
+## Resultado da validação PCF
+
+Validação realizada em 2026-12-10, em árvore temporária independente:
+
+- Aplicação do patch OpenAPI `0001`: concluída.
+- Aplicação do patch PCF `0002`: concluída.
+- Resolução de `github.com/free5gc/openapi v1.3.0` pelo `replace` local: confirmada.
+- `GOWORK=off go test -count=1 ./...`: todos os pacotes passaram.
+- `gofmt -d` nos arquivos Go modificados: nenhuma diferença.
+- A validação foi feita sem modificar a árvore Free5GC de trabalho.
